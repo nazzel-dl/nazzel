@@ -460,6 +460,9 @@ PAGE = r"""<!doctype html>
   .q .arrow{color:var(--green);font-size:18px;line-height:1}
   .hint{margin-top:12px;padding:11px 13px;border-radius:12px;font-size:12.5px;line-height:1.8;
     background:rgba(234,179,8,.10);border:1px solid rgba(234,179,8,.35);color:#facc15}
+  .ioshelp{margin-top:12px;padding:12px 14px;border-radius:12px;font-size:12.5px;line-height:1.9;
+    background:rgba(56,189,248,.09);border:1px solid rgba(56,189,248,.32);color:#bae6fd}
+  .ioshelp b{color:#e0f2fe}
   .prog{margin-top:14px}
   .bar{height:10px;border-radius:99px;background:#0a1219;overflow:hidden;border:1px solid var(--line)}
   .bar i{display:block;height:100%;width:0%;background:linear-gradient(90deg,var(--green2),var(--green));
@@ -520,7 +523,13 @@ PAGE = r"""<!doctype html>
       <div class="bar"><i id="fill"></i></div>
       <div class="pstat"><span id="pstate">جاري التنزيل…</span><span id="pnum"></span></div>
     </div>
+    <button type="button" class="go hidden" id="shareios">احفظ الفيديو في الصور</button>
     <a class="go hidden" id="save" href="#" download>احفظ الفيديو في تلفونك</a>
+    <div class="ioshelp hidden" id="ioshelp">
+      <b>لو الفيديو مبانش في الصور:</b><br>
+      افتح تطبيق «الملفات» ← مجلد Downloads ← اضغط على الفيديو مطوّل ← مشاركة ← احفظ الفيديو.<br>
+      الآيفون أحيانًا بيمنع المتصفح من فتح شاشة المشاركة، والطريقة دي بتشتغل دايمًا.
+    </div>
   </section>
 
   <section class="platforms">
@@ -545,7 +554,50 @@ PAGE = r"""<!doctype html>
   var card = $('card'), thumb = $('thumb'), titleEl = $('title'), metaEl = $('meta');
   var qualsEl = $('quals'), prog = $('prog'), fill = $('fill'), pstate = $('pstate'), hint = $('hint');
   var pnum = $('pnum'), save = $('save');
+  var shareBtn = $('shareios'), iosHelp = $('ioshelp');
   var current = null, pollTimer = null, busy = false;
+
+  // آيفون/آيباد: شاشة المشاركة هي الطريق الوحيد لحفظ الفيديو في تطبيق الصور.
+  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+              (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var IOS_SHARE_MAX = 100 * 1024 * 1024;   // فوق 100 ميجا الملف ممكن يقع على الآيفون
+  var SHARE_LABEL = 'احفظ الفيديو في الصور';
+
+  function resetSaveArea() {
+    shareBtn.classList.add('hidden');
+    shareBtn.disabled = false;
+    shareBtn.textContent = SHARE_LABEL;
+    iosHelp.classList.add('hidden');
+  }
+
+  function showIosHelp() { iosHelp.classList.remove('hidden'); }
+
+  shareBtn.addEventListener('click', function () {
+    var href = save.getAttribute('href');
+    if (!href) { showIosHelp(); return; }
+    var name = save.getAttribute('download') || 'video.mp4';
+    shareBtn.disabled = true;
+    shareBtn.textContent = 'بنجهّز الملف…';
+    fetch(href).then(function (r) {
+      if (!r.ok) throw new Error('http ' + r.status);
+      return r.blob();
+    }).then(function (blob) {
+      var file = new File([blob], name, { type: blob.type || 'video/mp4' });
+      if (!navigator.canShare || !navigator.canShare({ files: [file] })) {
+        throw new Error('canshare');
+      }
+      return navigator.share({ files: [file] });
+    }).then(function () {
+      shareBtn.disabled = false;
+      shareBtn.textContent = SHARE_LABEL;
+    }).catch(function (err) {
+      shareBtn.disabled = false;
+      shareBtn.textContent = SHARE_LABEL;
+      if (err && err.name === 'AbortError') return;   // المستخدم قفل شاشة المشاركة بنفسه
+      showIosHelp();
+      save.classList.remove('hidden');
+    });
+  });
 
   function showMsg(text, ok) {
     msg.textContent = text;
@@ -577,6 +629,7 @@ PAGE = r"""<!doctype html>
     hideMsg();
     card.classList.add('hidden');
     save.classList.add('hidden');
+    resetSaveArea();
     prog.classList.add('hidden');
     qualsEl.innerHTML = '';
     setBusy(true, 'بجيب الفيديو…');
@@ -663,6 +716,7 @@ PAGE = r"""<!doctype html>
     if (idx >= 0 && qualsEl.children[idx]) qualsEl.children[idx].classList.add('sel');
 
     save.classList.add('hidden');
+    resetSaveArea();
     prog.classList.remove('hidden');
     fill.style.width = '0%';
     pstate.textContent = 'جاري التنزيل…';
@@ -714,6 +768,14 @@ PAGE = r"""<!doctype html>
             save.setAttribute('download', d.filename || 'video.mp4');
             save.classList.remove('hidden');
             save.textContent = 'احفظ الفيديو في تلفونك' + (d.size_text ? ' (' + d.size_text + ')' : '');
+            if (isIOS) {
+              var bytes = d.size || 0;
+              if (navigator.canShare && (!bytes || bytes <= IOS_SHARE_MAX)) {
+                shareBtn.classList.remove('hidden');
+              } else {
+                showIosHelp();
+              }
+            }
             save.scrollIntoView({ behavior: 'smooth', block: 'center' });
             setBusy(false);
           } else if (d.status === 'error') {
@@ -794,6 +856,7 @@ class Handler(BaseHTTPRequestHandler):
                 "speed_text": (human_size(job["speed"]) + "/ث") if job.get("speed") else "",
                 "eta_text": mmss(job.get("eta")),
                 "filename": job.get("filename") or "",
+                "size": job.get("size") or 0,
                 "size_text": human_size(job.get("size")),
                 "error": job.get("error"),
             })
