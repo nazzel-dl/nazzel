@@ -572,6 +572,16 @@ PAGE = r"""<!doctype html>
 
   function showIosHelp() { iosHelp.classList.remove('hidden'); }
 
+  // canShare موجودة مش معناها إنها بتقبل الملفات، فبنسألها بنفس النوع اللي هنبعته.
+  function canShareFiles() {
+    if (!navigator.canShare) return false;
+    try {
+      return navigator.canShare({ files: [new File([new Blob([])], 'v.mp4', { type: 'video/mp4' })] });
+    } catch (e) {
+      return false;
+    }
+  }
+
   shareBtn.addEventListener('click', function () {
     var href = save.getAttribute('href');
     if (!href) { showIosHelp(); return; }
@@ -770,7 +780,7 @@ PAGE = r"""<!doctype html>
             save.textContent = 'احفظ الفيديو في تلفونك' + (d.size_text ? ' (' + d.size_text + ')' : '');
             if (isIOS) {
               var bytes = d.size || 0;
-              if (navigator.canShare && (!bytes || bytes <= IOS_SHARE_MAX)) {
+              if (canShareFiles() && (!bytes || bytes <= IOS_SHARE_MAX)) {
                 shareBtn.classList.remove('hidden');
               } else {
                 showIosHelp();
