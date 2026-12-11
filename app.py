@@ -215,12 +215,15 @@ def playable(info):
 
 
 def media_text(info):
-    """وصف قصير للي المستخدم بياخده فعلًا: الدقة والكوديك."""
+    """وصف قصير للي المستخدم بياخده فعلًا: الأبعاد والكوديك."""
     if not info or not info["video"]:
         return ""
     parts = []
-    if info["height"]:
-        parts.append("%dp" % info["height"])
+    w, h = info.get("width") or 0, info.get("height") or 0
+    if w and h:
+        parts.append("%d×%d" % (w, h))
+    elif h:
+        parts.append("%dp" % h)
     parts.append(info["vcodec"] or "video")
     if info["acodec"]:
         parts.append(info["acodec"])
@@ -264,7 +267,12 @@ def ensure_playable(job, path):
             os.remove(path)
         except OSError:
             pass
-        return fixed, info2
+        final = os.path.join(job["dir"], base + ".mp4")
+        try:
+            os.replace(fixed, final)
+            return final, info2
+        except OSError:
+            return fixed, info2
     if fixed and os.path.exists(fixed):
         try:
             os.remove(fixed)
@@ -277,6 +285,7 @@ def quality_list(info):
     formats = [f for f in (info.get("formats") or []) if f]
     audio_size = 0
     heights = {}
+    widths = {}
     for f in formats:
         size = f.get("filesize") or f.get("filesize_approx") or 0
         h = f.get("height")
@@ -290,6 +299,8 @@ def quality_list(info):
         elif is_video and h:
             if size > heights.get(h, 0):
                 heights[h] = size
+                if f.get("width"):
+                    widths[h] = f.get("width")
     if not heights and info.get("height"):
         heights[info["height"]] = info.get("filesize") or info.get("filesize_approx") or 0
 
@@ -303,7 +314,8 @@ def quality_list(info):
     out.append({
         "quality": "best",
         "label": "أعلى جودة متاحة",
-        "badge": ("%dp" % top) if top else "",
+        "badge": (("%d×%d" % (widths[top], top)) if widths.get(top) and widths[top] != top
+                  else (("%dp" % top) if top else "")),
         "size": best_size,
         "size_text": human_size(best_size),
     })
@@ -314,7 +326,8 @@ def quality_list(info):
         size = heights[h] + (audio_size if HAS_FFMPEG else 0)
         out.append({
             "quality": str(h),
-            "label": "%dp" % h,
+            "label": (("%d×%d" % (widths[h], h)) if widths.get(h) and widths[h] != h
+                      else ("%dp" % h)),
             "badge": notes.get(h, ""),
             "size": size,
             "size_text": human_size(size),
