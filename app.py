@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -53,6 +54,12 @@ except Exception:                                          # pragma: no cover
     yt_dlp = None
 
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
+FFPROBE = shutil.which("ffprobe")
+HAS_FFPROBE = FFPROBE is not None
+
+# الصيغة اللي أي تلفون بيفتحها من غير مشاكل
+GOOD_VCODECS = ("h264",)
+GOOD_ACODECS = ("aac",)
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -130,6 +137,9 @@ def friendly_error(raw, url=""):
     if "ffmpeg" in m:
         return ("محتاج ffmpeg عشان يدمج الصورة مع الصوت. على الموبايل: pkg install ffmpeg "
                 "وعلى الكمبيوتر نزّله من ffmpeg.org، وبعدها جرّب تاني.")
+    if "playable_fail" in m:
+        return ("الملف اللي نزل مش سليم — ناقص صورة أو صوت، أو بصيغة التلفون مش بيعرضها. "
+                "جرّب جودة تانية أو لينك تاني.")
     if "geo" in m and "restrict" in m:
         return "الفيديو محجوب في بلدك."
     return "حصلت مشكلة وأنا بجيب الفيديو. جرّب لينك تاني، ولو نفس الحكاية ابعتلي الرسالة دي: " + (raw or "")[:300]
@@ -152,6 +162,11 @@ def content_disposition(name):
 # yt-dlp
 # ----------------------------------------------------------------------------
 def build_format(quality):
+    """بنختار أعلى دقة متاحة، وبنفضّل h264/aac لو موجودين بنفس الدقة.
+
+    مش بننزّل دقة أقل عشان الكوديك: لو أحسن حاجة مش h264 بنحوّلها بعد التنزيل
+    (ensure_playable) بنفس الدقة، بدل ما ننزّل حاجة أوطى من غير ما نبلّغ.
+    """
     q = (quality or "best").strip()
     if q == "audio":
         return "bestaudio/best"
@@ -160,8 +175,102 @@ def build_format(quality):
             return "best[ext=mp4]/best"
         return "best[height<=%s][ext=mp4]/best[height<=%s]/best" % (q, q)
     if q in ("best", ""):
-        return "bestvideo*+bestaudio/best"
-    return ("bestvideo*[height<=%s]+bestaudio/best[height<=%s]/best" % (q, q))
+        return "bv*+ba/b"
+    return "bv*[height<=%s]+ba/b[height<=%s]" % (q, q)
+
+
+def probe_media(path):
+    """بنسأل ffprobe عن المسارات والكوديك، وبيرجع None لو مش متاح."""
+    if not HAS_FFPROBE or not path or not os.path.exists(path):
+        return None
+    try:
+        raw = subprocess.check_output(
+            [FFPROBE, "-v", "error", "-show_entries",
+             "stream=index,codec_type,codec_name,height,width",
+             "-of", "json", path],
+            stderr=subprocess.DEVNULL, timeout=120)
+        data = json.loads(raw.decode("utf-8", "replace") or "{}")
+    except Exception:
+        return None
+    streams = data.get("streams") or []
+    video = [s for s in streams if s.get("codec_type") == "video"]
+    audio = [s for s in streams if s.get("codec_type") == "audio"]
+    return {
+        "video": video,
+        "audio": audio,
+        "vcodec": (video[0].get("codec_name") or "") if video else "",
+        "acodec": (audio[0].get("codec_name") or "") if audio else "",
+        "height": (video[0].get("height") or 0) if video else 0,
+        "width": (video[0].get("width") or 0) if video else 0,
+    }
+
+
+def playable(info):
+    """هل الملف هيتفتح على أي تلفون؟ لازم صورة h264 وصوت aac."""
+    if not info:
+        return False
+    return bool(info["video"] and info["audio"]
+                and info["vcodec"] in GOOD_VCODECS
+                and info["acodec"] in GOOD_ACODECS)
+
+
+def media_text(info):
+    """وصف قصير للي المستخدم بياخده فعلًا: الدقة والكوديك."""
+    if not info or not info["video"]:
+        return ""
+    parts = []
+    if info["height"]:
+        parts.append("%dp" % info["height"])
+    parts.append(info["vcodec"] or "video")
+    if info["acodec"]:
+        parts.append(info["acodec"])
+    return " • ".join(parts)
+
+
+def transcode_playable(src, dst):
+    """بيحوّل لـ h264 + aac بنفس الدقة، عشان جاليري الأندرويد يعرض الصورة."""
+    cmd = [shutil.which("ffmpeg") or "ffmpeg", "-y", "-i", src,
+           "-map", "0:v:0", "-map", "0:a:0?",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+           "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+           "-movflags", "+faststart", dst]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                   timeout=1800, check=True)
+    return dst
+
+
+def ensure_playable(job, path):
+    """بوابة الفحص: لو الملف مش h264+aac بنحوّله مرة واحدة، وإلا بنفشل بوضوح.
+
+    بترجع (path, info) للملف اللي هيتسلّم للمستخدم.
+    """
+    info = probe_media(path)
+    if info is None:
+        return path, None            # ffprobe مش متاح: منقدرش نتحقق
+    if playable(info):
+        return path, info
+
+    job["status"] = "merging"        # الواجهة بتقول "بنجهّز الملف…"
+    base = os.path.splitext(os.path.basename(path))[0]
+    fixed = os.path.join(job["dir"], base + ".fix.mp4")
+    try:
+        transcode_playable(path, fixed)
+    except Exception:
+        fixed = None
+    info2 = probe_media(fixed) if fixed else None
+    if playable(info2):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return fixed, info2
+    if fixed and os.path.exists(fixed):
+        try:
+            os.remove(fixed)
+        except OSError:
+            pass
+    raise RuntimeError("PLAYABLE_FAIL")
 
 
 def quality_list(info):
@@ -323,6 +432,8 @@ def run_job(job):
     }
     if HAS_FFMPEG:
         opts["merge_output_format"] = "mp4"
+        # نفس الدقة الأول، وبعدين h264/aac عشان أقل تحويل ممكن
+        opts["format_sort"] = ["res", "vcodec:h264", "acodec:aac", "ext:mp4"]
         if job["quality"] == "audio":
             opts["postprocessors"] = [{
                 "key": "FFmpegExtractAudio",
@@ -342,6 +453,12 @@ def run_job(job):
             raise RuntimeError("مفيش ملف اتنزل")
         files.sort(key=lambda p: os.path.getsize(p), reverse=True)
         path = files[0]
+
+        # بوابة الفحص قبل التسليم: صورة h264 + صوت aac، وإلا تحويل مرة واحدة
+        if job["quality"] != "audio":
+            path, info = ensure_playable(job, path)
+            job["media_text"] = media_text(info)
+
         pretty = clean_filename(os.path.basename(path))
         if pretty != os.path.basename(path):
             target = os.path.join(job["dir"], pretty)
@@ -817,7 +934,7 @@ PAGE = r"""<!doctype html>
             clearInterval(pollTimer);
             fill.style.width = '100%';
             pstate.textContent = 'خلص';
-            pnum.textContent = d.size_text || '';
+            pnum.textContent = [d.size_text, d.media_text].filter(Boolean).join(' • ');
             save.href = '/api/file?job=' + encodeURIComponent(jobId);
             save.setAttribute('download', d.filename || 'video.mp4');
             save.classList.remove('hidden');
@@ -917,6 +1034,7 @@ class Handler(BaseHTTPRequestHandler):
                 "filename": job.get("filename") or "",
                 "size": job.get("size") or 0,
                 "size_text": human_size(job.get("size")),
+                "media_text": job.get("media_text") or "",
                 "error": job.get("error"),
             })
         elif path == "/api/file":
