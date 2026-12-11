@@ -297,12 +297,16 @@ def quality_list(info):
         if is_audio:
             audio_size = max(audio_size, size)
         elif is_video and h:
-            if size > heights.get(h, 0):
+            if h not in heights:
+                heights[h] = size
+                widths[h] = f.get("width") or 0
+            elif size > heights[h]:
                 heights[h] = size
                 if f.get("width"):
                     widths[h] = f.get("width")
     if not heights and info.get("height"):
         heights[info["height"]] = info.get("filesize") or info.get("filesize_approx") or 0
+        widths[info["height"]] = info.get("width") or 0
 
     out = []
     top = max(heights) if heights else (info.get("height") or 0)
