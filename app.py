@@ -42,7 +42,8 @@ JOB_TTL = 15 * 60          # نشيل الملفات المؤقتة بعد 15 د
 MAX_ACTIVE_JOBS = 1        # سيرفر مجاني 512 ميجا: تنزيل واحد بس في نفس الوقت
 MAX_JOB_BYTES = 220 * 1024 * 1024   # أقصى حجم للفيديو الواحد
 MAX_JOB_SECONDS = 20 * 60           # أقصى مدة للفيديو الواحد
-VERBOSE_UNTIL = time.time() + 24 * 60 * 60   # بنسجّل الطلبات يوم واحد بس
+LOGGING_CUTOFF = 1797260400   # 2026-12-14 15:00 UTC — وقت ثابت: التسجيل بيقف لوحده، ومش بيتأجل مع أي restart
+LOGGING_ON = bool(os.environ.get("NAZZEL_VERBOSE")) or time.time() < LOGGING_CUTOFF
 CHUNK = 256 * 1024
 
 try:
@@ -1020,14 +1021,84 @@ PAGE = r"""<!doctype html>
 # ----------------------------------------------------------------------------
 # السيرفر
 # ----------------------------------------------------------------------------
+ROUTE_NAMES = {
+    "/": "page",
+    "/index.html": "page",
+    "/healthz": "health",
+    "/favicon.ico": "icon",
+    "/apple-touch-icon.png": "icon",
+    "/apple-touch-icon-precomposed.png": "icon",
+    "/icon-192.png": "icon",
+    "/icon-512.png": "icon",
+    "/manifest.webmanifest": "manifest",
+    "/manifest.json": "manifest",
+    "/api/info": "info",
+    "/api/download": "download",
+    "/api/progress": "progress",
+    "/api/file": "file",
+}
+
+
+def size_bucket(n):
+    try:
+        n = int(n)
+    except Exception:
+        return "?"
+    if n <= 0:
+        return "0"
+    if n < 10 * 1024:
+        return "<10k"
+    if n < 1024 * 1024:
+        return "<1m"
+    if n < 50 * 1024 * 1024:
+        return "<50m"
+    return "50m+"
+
+
+def error_class(code):
+    try:
+        c = int(code)
+    except Exception:
+        return "-"
+    if c < 400:
+        return "-"
+    return "client" if c < 500 else "server"
+
+
+def log_line(method, raw_path, host, code, size, ms):
+    """سطر لوج من غير أي مسار أو query string أو توكن — اسم المسار وبس."""
+    parsed = urlparse(raw_path or "/")
+    route = ROUTE_NAMES.get(parsed.path, "other")
+    job = ""
+    try:
+        job = (parse_qs(parsed.query).get("job") or [""])[0]
+    except Exception:
+        job = ""
+    job = job if re.match(r"^[a-f0-9]{8,16}$", job or "") else "-"
+    host = (host or "").split(":")[0]
+    host = host if re.match(r"^[A-Za-z0-9.-]{3,80}$", host) else "-"
+    return "route=%s job=%s host=%s status=%s size=%s ms=%s err=%s" % (
+        route, job, host, code, size_bucket(size), ms, error_class(code))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Nazzel/" + VERSION
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
-        # تسجيل الطلبات لمدة يوم بس، عشان نعرف أي لينك بيوقّع السيرفر لو اتكرر
-        if os.environ.get("NAZZEL_VERBOSE") or time.time() < VERBOSE_UNTIL:
-            sys.stderr.write("%s - %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+        # بنسجّل بس اللي في log_request: مفيش مسار ولا query string ولا توكن
+        return
+
+    def log_request(self, code="-", size="-"):
+        if not LOGGING_ON:
+            return
+        try:
+            ms = int((time.time() - getattr(self, "_t0", time.time())) * 1000)
+            host = (self.headers.get("Host") if self.headers else "") or ""
+            line = log_line(self.command or "-", self.path, host, code, size, ms)
+            sys.stderr.write("%s %s %s\n" % (time.strftime("%H:%M:%S"), self.command or "-", line))
+        except Exception:
+            pass
 
     # -- أدوات -------------------------------------------------------------
     def _send(self, code, body=b"", ctype="application/json; charset=utf-8", extra=None):
@@ -1059,6 +1130,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- المسارات ----------------------------------------------------------
     def do_GET(self):
+        self._t0 = time.time()
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/healthz":
@@ -1096,6 +1168,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
+        self._t0 = time.time()
         path = urlparse(self.path).path
         data = self._body()
         if path == "/api/info":
