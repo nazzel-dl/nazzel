@@ -446,6 +446,11 @@ def run_job(job):
             job["status"] = "downloading"
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             got = d.get("downloaded_bytes") or 0
+            # حاجز صلب: لو الحجم مش معروف قبل التنزيل، بنوقف أول ما نعدّي الحد
+            if total and total > MAX_JOB_BYTES:
+                raise RuntimeError("too_big: الحجم %d ميجا" % int(total // (1024 * 1024)))
+            if got > MAX_JOB_BYTES:
+                raise RuntimeError("too_big: عدّينا %d ميجا" % int(got // (1024 * 1024)))
             if total:
                 job["percent"] = round(min(100.0, got * 100.0 / total), 1)
             job["speed"] = d.get("speed")
@@ -497,6 +502,8 @@ def run_job(job):
             raise RuntimeError("مفيش ملف اتنزل")
         files.sort(key=lambda p: os.path.getsize(p), reverse=True)
         path = files[0]
+        if os.path.getsize(path) > MAX_JOB_BYTES:
+            raise RuntimeError("too_big: الملف %d ميجا" % int(os.path.getsize(path) // (1024 * 1024)))
 
         # بوابة الفحص قبل التسليم: صورة h264 + صوت aac، وإلا تحويل مرة واحدة
         if job["quality"] != "audio":
