@@ -39,7 +39,10 @@ APP_NAME = "نزّل"
 VERSION = "1.0"
 DEFAULT_PORT = int(os.environ.get("PORT") or 8765)
 JOB_TTL = 15 * 60          # نشيل الملفات المؤقتة بعد 15 دقيقة
-MAX_ACTIVE_JOBS = 3        # سيرفر مجاني = موارد قليلة
+MAX_ACTIVE_JOBS = 1        # سيرفر مجاني 512 ميجا: تنزيل واحد بس في نفس الوقت
+MAX_JOB_BYTES = 220 * 1024 * 1024   # أقصى حجم للفيديو الواحد
+MAX_JOB_SECONDS = 20 * 60           # أقصى مدة للفيديو الواحد
+VERBOSE_UNTIL = time.time() + 24 * 60 * 60   # بنسجّل الطلبات يوم واحد بس
 CHUNK = 256 * 1024
 
 try:
@@ -134,6 +137,9 @@ def friendly_error(raw, url=""):
     if "timed out" in m or "timeout" in m or "getaddrinfo" in m or "connection" in m \
             or "network" in m or "temporary failure" in m or "ssl" in m:
         return "النت فصل أو الموقع مش راضي يرد. اتأكد من الإنترنت وجرّب تاني."
+    if "too_big" in m:
+        return ("الفيديو ده كبير أوي على السيرفر المجاني (أقصى حد حوالي ٢٠ دقيقة أو ٢٢٠ ميجا). "
+                "جرّب فيديو أقصر.")
     if "ffmpeg" in m:
         return ("محتاج ffmpeg عشان يدمج الصورة مع الصوت. على الموبايل: pkg install ffmpeg "
                 "وعلى الكمبيوتر نزّله من ffmpeg.org، وبعدها جرّب تاني.")
@@ -232,7 +238,7 @@ def media_text(info):
 
 def transcode_playable(src, dst):
     """بيحوّل لـ h264 + aac بنفس الدقة، عشان جاليري الأندرويد يعرض الصورة."""
-    cmd = [shutil.which("ffmpeg") or "ffmpeg", "-y", "-i", src,
+    cmd = [shutil.which("ffmpeg") or "ffmpeg", "-y", "-threads", "1", "-i", src,
            "-map", "0:v:0", "-map", "0:a:0?",
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
            "-pix_fmt", "yuv420p",
@@ -416,6 +422,24 @@ def new_job(url, quality):
 def run_job(job):
     fmt = build_format(job["quality"])
 
+    # فحص المدة والحجم قبل التنزيل: السيرفر المجاني ٥١٢ ميجا، وفيديو كبير بيوقّعه
+    probe_opts = {"quiet": True, "no_warnings": True, "no_color": True,
+                  "noplaylist": True, "skip_download": True, "socket_timeout": 25,
+                  "nocheckcertificate": True, "cachedir": False}
+    try:
+        with yt_dlp.YoutubeDL(probe_opts) as ydp:
+            meta = ydp.extract_info(job["url"], download=False) or {}
+        dur = float(meta.get("duration") or 0)
+        est = meta.get("filesize") or meta.get("filesize_approx") or 0
+        if dur and dur > MAX_JOB_SECONDS:
+            raise RuntimeError("too_big: مدة الفيديو %d دقيقة" % int(dur // 60))
+        if est and est > MAX_JOB_BYTES:
+            raise RuntimeError("too_big: حجم الفيديو %d ميجا" % int(est // (1024 * 1024)))
+    except RuntimeError:
+        raise
+    except Exception:
+        pass          # لو الفحص نفسه فشل، منكمّلش نمنع التنزيل
+
     def hook(d):
         st = d.get("status")
         if st == "downloading":
@@ -444,7 +468,10 @@ def run_job(job):
         "socket_timeout": 25,
         "nocheckcertificate": True,
         "cachedir": False,
-        "concurrent_fragment_downloads": 4,
+        "concurrent_fragment_downloads": 1,   # ٤ كانوا بياكلوا الذاكرة
+        "buffersize": 1024 * 1024,
+        "http_chunk_size": 1024 * 1024,
+        "max_filesize": MAX_JOB_BYTES,
         "windowsfilenames": True,
     }
     if HAS_FFMPEG:
@@ -991,8 +1018,9 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
-        if os.environ.get("NAZZEL_VERBOSE"):
-            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        # تسجيل الطلبات لمدة يوم بس، عشان نعرف أي لينك بيوقّع السيرفر لو اتكرر
+        if os.environ.get("NAZZEL_VERBOSE") or time.time() < VERBOSE_UNTIL:
+            sys.stderr.write("%s - %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
 
     # -- أدوات -------------------------------------------------------------
     def _send(self, code, body=b"", ctype="application/json; charset=utf-8", extra=None):
