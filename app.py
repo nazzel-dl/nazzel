@@ -17,6 +17,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -44,7 +45,11 @@ MAX_JOB_BYTES = 220 * 1024 * 1024   # أقصى حجم للفيديو الواح�
 MAX_JOB_SECONDS = 20 * 60           # أقصى مدة للفيديو الواحد
 MEM_LIMIT_MB = 400                  # لو ذاكرة الحاوية (السيرفر + ffmpeg) عدّت كده بنقطع الشغل
 LOGGING_CUTOFF = 1797260400   # 2026-12-14 15:00 UTC — وقت ثابت: التسجيل بيقف لوحده، ومش بيتأجل مع أي restart
-LOGGING_ON = bool(os.environ.get("NAZZEL_VERBOSE")) or time.time() < LOGGING_CUTOFF
+def logging_on(now=None):
+    """بنقرّر عند كل طلب، مش عند التشغيل: بعد الوقت الثابت التسجيل بيقف لوحده من غير restart."""
+    if os.environ.get("NAZZEL_VERBOSE"):
+        return True
+    return (time.time() if now is None else now) < LOGGING_CUTOFF
 CHUNK = 256 * 1024
 
 try:
@@ -1159,6 +1164,11 @@ def error_class(code):
     return "client" if c < 500 else "server"
 
 
+def job_tag(job_id):
+    """بصمة قصيرة للجوب: تربط السطور ببعضها من غير ما تكون مفتاح تنزيل."""
+    return hashlib.sha256((job_id or "").encode()).hexdigest()[:8]
+
+
 def log_line(method, raw_path, host, code, size, ms):
     """سطر لوج من غير أي مسار أو query string أو توكن — اسم المسار وبس."""
     parsed = urlparse(raw_path or "/")
@@ -1168,7 +1178,7 @@ def log_line(method, raw_path, host, code, size, ms):
         job = (parse_qs(parsed.query).get("job") or [""])[0]
     except Exception:
         job = ""
-    job = job if re.match(r"^[a-f0-9]{8,16}$", job or "") else "-"
+    job = job_tag(job) if re.match(r"^[a-f0-9]{8,16}$", job or "") else "-"
     host = (host or "").split(":")[0]
     host = host if re.match(r"^[A-Za-z0-9.-]{3,80}$", host) else "-"
     return "route=%s job=%s host=%s status=%s size=%s ms=%s err=%s mem=%sm" % (
@@ -1185,7 +1195,7 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def log_request(self, code="-", size="-"):
-        if not LOGGING_ON:
+        if not logging_on():
             return
         try:
             ms = int((time.time() - getattr(self, "_t0", time.time())) * 1000)
