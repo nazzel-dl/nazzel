@@ -42,7 +42,7 @@ JOB_TTL = 15 * 60          # نشيل الملفات المؤقتة بعد 15 د
 MAX_ACTIVE_JOBS = 1        # سيرفر مجاني 512 ميجا: تنزيل واحد بس في نفس الوقت
 MAX_JOB_BYTES = 220 * 1024 * 1024   # أقصى حجم للفيديو الواحد
 MAX_JOB_SECONDS = 20 * 60           # أقصى مدة للفيديو الواحد
-MEM_LIMIT_MB = 420                  # لو الذاكرة عدّت كده بنقطع الشغل قبل ما السيرفر يقع
+MEM_LIMIT_MB = 400                  # لو ذاكرة الحاوية (السيرفر + ffmpeg) عدّت كده بنقطع الشغل
 LOGGING_CUTOFF = 1797260400   # 2026-12-14 15:00 UTC — وقت ثابت: التسجيل بيقف لوحده، ومش بيتأجل مع أي restart
 LOGGING_ON = bool(os.environ.get("NAZZEL_VERBOSE")) or time.time() < LOGGING_CUTOFF
 CHUNK = 256 * 1024
@@ -183,11 +183,54 @@ def rss_mb():
     return 0
 
 
+def _read_int(path):
+    try:
+        with open(path) as fh:
+            return int(fh.read().strip())
+    except Exception:
+        return 0
+
+
+def total_mem_mb():
+    """ذاكرة الحاوية الفعلية (anon) = السيرفر + ffmpeg. الكاش مش محسوب."""
+    v = _read_int("/sys/fs/cgroup/memory.current")
+    if v > 0:
+        try:
+            with open("/sys/fs/cgroup/memory.stat") as fh:
+                for line in fh:
+                    if line.startswith("anon "):
+                        return int(line.split()[1]) // (1024 * 1024)
+        except Exception:
+            pass
+        return v // (1024 * 1024)
+    v = _read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    if v > 0:
+        return v // (1024 * 1024)
+    # fallback: احنا + أولادنا
+    total = rss_mb()
+    me = str(os.getpid())
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % pid) as fh:
+                    parts = fh.read().split()
+                if len(parts) > 3 and parts[3] == me:
+                    total += _read_int("/proc/%s/statm" % pid) * 4 // 1024
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return total
+
+
 def watch_memory(job, holder):
     """حارس ذاكرة: لو الشغل عدّى الحد، بنقطع التحويل/التنزيل وبنفشل الجوب بدل ما السيرفر يقع."""
     while job.get("status") in ("starting", "downloading", "merging"):
         time.sleep(2)
-        if rss_mb() > MEM_LIMIT_MB:
+        used = total_mem_mb() or rss_mb()
+        if used > MEM_LIMIT_MB:
             job["oom"] = True
             proc = holder.get("proc")
             if proc is not None:
@@ -1128,8 +1171,9 @@ def log_line(method, raw_path, host, code, size, ms):
     job = job if re.match(r"^[a-f0-9]{8,16}$", job or "") else "-"
     host = (host or "").split(":")[0]
     host = host if re.match(r"^[A-Za-z0-9.-]{3,80}$", host) else "-"
-    return "route=%s job=%s host=%s status=%s size=%s ms=%s err=%s" % (
-        route, job, host, code, size_bucket(size), ms, error_class(code))
+    return "route=%s job=%s host=%s status=%s size=%s ms=%s err=%s mem=%sm" % (
+        route, job, host, code, size_bucket(size), ms, error_class(code),
+        total_mem_mb() or rss_mb())
 
 
 class Handler(BaseHTTPRequestHandler):
