@@ -42,6 +42,7 @@ JOB_TTL = 15 * 60          # نشيل الملفات المؤقتة بعد 15 د
 MAX_ACTIVE_JOBS = 1        # سيرفر مجاني 512 ميجا: تنزيل واحد بس في نفس الوقت
 MAX_JOB_BYTES = 220 * 1024 * 1024   # أقصى حجم للفيديو الواحد
 MAX_JOB_SECONDS = 20 * 60           # أقصى مدة للفيديو الواحد
+MEM_LIMIT_MB = 420                  # لو الذاكرة عدّت كده بنقطع الشغل قبل ما السيرفر يقع
 LOGGING_CUTOFF = 1797260400   # 2026-12-14 15:00 UTC — وقت ثابت: التسجيل بيقف لوحده، ومش بيتأجل مع أي restart
 LOGGING_ON = bool(os.environ.get("NAZZEL_VERBOSE")) or time.time() < LOGGING_CUTOFF
 CHUNK = 256 * 1024
@@ -138,6 +139,8 @@ def friendly_error(raw, url=""):
     if "timed out" in m or "timeout" in m or "getaddrinfo" in m or "connection" in m \
             or "network" in m or "temporary failure" in m or "ssl" in m:
         return "النت فصل أو الموقع مش راضي يرد. اتأكد من الإنترنت وجرّب تاني."
+    if "too_heavy" in m:
+        return ("الفيديو ده تقيل على السيرفر المجاني، فمقدرتش أجهّزه. جرّب فيديو أقصر أو جودة أقل.")
     if "too_big" in m:
         return ("الفيديو ده كبير أوي على السيرفر المجاني (أقصى حد حوالي ٢٠ دقيقة أو ٢٢٠ ميجا). "
                 "جرّب فيديو أقصر.")
@@ -168,6 +171,33 @@ def content_disposition(name):
 # ----------------------------------------------------------------------------
 # yt-dlp
 # ----------------------------------------------------------------------------
+def rss_mb():
+    """ذاكرة العملية الحالية بالميجا (من /proc)."""
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 0
+
+
+def watch_memory(job, holder):
+    """حارس ذاكرة: لو الشغل عدّى الحد، بنقطع التحويل/التنزيل وبنفشل الجوب بدل ما السيرفر يقع."""
+    while job.get("status") in ("starting", "downloading", "merging"):
+        time.sleep(2)
+        if rss_mb() > MEM_LIMIT_MB:
+            job["oom"] = True
+            proc = holder.get("proc")
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            return
+
+
 def build_format(quality):
     """بنختار أعلى دقة متاحة، وبنفضّل h264/aac لو موجودين بنفس الدقة.
 
@@ -237,16 +267,31 @@ def media_text(info):
     return " • ".join(parts)
 
 
-def transcode_playable(src, dst):
+def transcode_playable(src, dst, holder=None):
     """بيحوّل لـ h264 + aac بنفس الدقة، عشان جاليري الأندرويد يعرض الصورة."""
+    # سقف ١٩٢٠ على الضلع الأطول: تحويل 4K لوحده كان بياخد ٦٨٠ ميجا والسيرفر ٥١٢
+    SCALE = ("scale='if(gte(iw,ih),min(1920,iw),-2)':"
+             "'if(gte(iw,ih),-2,min(1920,ih))'")
     cmd = [shutil.which("ffmpeg") or "ffmpeg", "-y", "-threads", "1", "-i", src,
-           "-map", "0:v:0", "-map", "0:a:0?",
+           "-map", "0:v:0", "-map", "0:a:0?", "-vf", SCALE,
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
            "-pix_fmt", "yuv420p",
            "-c:a", "aac", "-b:a", "160k", "-ac", "2",
            "-movflags", "+faststart", dst]
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                   timeout=1800, check=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if holder is not None:
+        holder["proc"] = proc
+    try:
+        _out, err = proc.communicate(timeout=1800)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError("too_heavy: التحويل طال أوي")
+    finally:
+        if holder is not None:
+            holder["proc"] = None
+    if proc.returncode != 0:
+        raise RuntimeError((err or b"").decode("utf-8", "replace")[-400:] or "ffmpeg failed")
     return dst
 
 
@@ -265,8 +310,10 @@ def ensure_playable(job, path):
     base = os.path.splitext(os.path.basename(path))[0]
     fixed = os.path.join(job["dir"], base + ".fix.mp4")
     try:
-        transcode_playable(path, fixed)
+        transcode_playable(path, fixed, job.get("_holder"))
     except Exception:
+        if job.get("oom"):
+            raise RuntimeError("too_heavy: الذاكرة عدّت الحد")
         fixed = None
     info2 = probe_media(fixed) if fixed else None
     if playable(info2):
@@ -422,6 +469,8 @@ def new_job(url, quality):
 
 def run_job(job):
     fmt = build_format(job["quality"])
+    job["_holder"] = {}
+    threading.Thread(target=watch_memory, args=(job, job["_holder"]), daemon=True).start()
 
     # فحص المدة والحجم قبل التنزيل: السيرفر المجاني ٥١٢ ميجا، وفيديو كبير بيوقّعه
     probe_opts = {"quiet": True, "no_warnings": True, "no_color": True,
@@ -452,6 +501,8 @@ def run_job(job):
                 raise RuntimeError("too_big: الحجم %d ميجا" % int(total // (1024 * 1024)))
             if got > MAX_JOB_BYTES:
                 raise RuntimeError("too_big: عدّينا %d ميجا" % int(got // (1024 * 1024)))
+            if job.get("oom"):
+                raise RuntimeError("too_heavy: الذاكرة عدّت الحد")
             if total:
                 job["percent"] = round(min(100.0, got * 100.0 / total), 1)
             job["speed"] = d.get("speed")
